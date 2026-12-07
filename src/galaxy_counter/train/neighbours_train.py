@@ -24,6 +24,10 @@ drawn first, exactly as without it, so the validation set is unchanged; listed g
 are then removed from the training subset only. Use it to withhold galaxies from the
 encoder (e.g. evaluation galaxies, or duplicate entries of held-out galaxies).
 
+--s2z-store <store> trains from a survey2zarray dataset store (galaxy_counter.s2z) instead of
+--precomputed-h5. The split and exclusions come from the store's catalogue, and S2ZDataLoader
+shards the batches across ranks.
+
 Note on the learning-rate schedule: the model's CosineAnnealingLR uses
 T_max = trainer.max_epochs, which Lightning sets to -1 when only max_steps is given.
 The learning rate then alternates between lr and 0 every epoch. This is the released
@@ -91,6 +95,14 @@ def parse_args():
     parser.add_argument("--precomputed-h5", default=os.getenv("GALAXY_COUNTER_PRECOMPUTED_H5"),
                         help="train_neighbors.vds from merge_neighbor_shards.py "
                              "(default: $GALAXY_COUNTER_PRECOMPUTED_H5)")
+    parser.add_argument("--s2z-store", default=os.getenv("GALAXY_COUNTER_S2Z_STORE"),
+                        help="survey2zarray dataset store to train from instead (default: $GALAXY_COUNTER_S2Z_STORE)")
+    parser.add_argument("--s2z-cutout-arcsec", type=float, default=None,
+                        help="Cutout served before the centre crop (default: galaxy_counter.s2z.CUTOUT_ARCSEC)")
+    parser.add_argument("--s2z-in-memory", choices=("auto", "true", "false"), default="auto",
+                        help="Hold the cutouts in memory (auto: S2ZDataLoader decides)")
+    parser.add_argument("--max-neighbors", type=int, default=5,
+                        help="Same-instrument neighbours per sample, with --s2z-store")
     parser.add_argument("--output-dir", default=os.getenv("GALAXY_COUNTER_CHECKPOINT_DIR", "./outputs"),
                         help="Checkpoints and W&B files go in <output-dir>/<run-name> "
                              "(default: $GALAXY_COUNTER_CHECKPOINT_DIR or ./outputs)")
@@ -105,8 +117,8 @@ def parse_args():
     parser.add_argument("--val-ratio", type=float, default=0.05)
     parser.add_argument("--val-check-interval", type=int, default=1000)
     parser.add_argument("--checkpoint-every", type=int, default=1000, help="Save latest/last.ckpt every N steps")
-    parser.add_argument("--num-workers", type=int, default=0,
-                        help="0 is usually fastest: the dataset is already in RAM")
+    parser.add_argument("--num-workers", type=int, default=None,
+                        help="Default 0 with --precomputed-h5 (the dataset is in RAM), survey2zarray's choice with --s2z-store")
     parser.add_argument("--precision", default="bf16-mixed")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--exclude-from-training", default=None, metavar="NPY",
@@ -115,22 +127,18 @@ def parse_args():
     parser.add_argument("--ckpt-path", default=None,
                         help="Resume from this checkpoint, or 'last' for <output-dir>/<run-name>/checkpoints/last.ckpt")
     args = parser.parse_args()
-    if not args.precomputed_h5:
-        parser.error("--precomputed-h5 is required (or set GALAXY_COUNTER_PRECOMPUTED_H5)")
+    if bool(args.precomputed_h5) == bool(args.s2z_store):
+        parser.error("give exactly one of --precomputed-h5 and --s2z-store "
+                     "(or set GALAXY_COUNTER_PRECOMPUTED_H5 / GALAXY_COUNTER_S2Z_STORE)")
+    if args.s2z_store and args.exclude_from_training:
+        parser.error("--exclude-from-training is for --precomputed-h5; the store's catalogue holds the exclusions")
+    if args.num_workers is None and args.precomputed_h5:
+        args.num_workers = 0
     return args
 
 
-def main():
-    args = parse_args()
-    if args.seed is not None:
-        pl.seed_everything(args.seed, workers=True)
-
-    batch_size = args.batch_size
-    precision_setting = args.precision
-    run_dir = os.path.join(args.output_dir, args.run_name)
-    ckpt_dir = os.path.join(run_dir, "checkpoints")
-    os.makedirs(run_dir, exist_ok=True)
-
+def precomputed_loaders(args, batch_size):
+    """Train/val datasets and loaders from the precomputed batches."""
     # Single dataset, then train/val split by index
     dataset = NeighborsPrecomputedDataset(args.precomputed_h5)
 
@@ -172,6 +180,79 @@ def main():
         persistent_workers=args.num_workers > 0,
         pin_memory=True,
     )
+    return train_ds, val_ds, train_loader, val_loader
+
+
+def s2z_datasets(args):
+    """Train and val S2ZNeighboursDataset from the store."""
+    from galaxy_counter.s2z import CUTOUT_ARCSEC
+    from galaxy_counter.s2z.dataset import S2ZNeighboursDataset
+
+    in_memory = {"auto": "auto", "true": True, "false": False}[args.s2z_in_memory]
+    common = dict(max_neighbors=args.max_neighbors, cutout_arcsec=args.s2z_cutout_arcsec or CUTOUT_ARCSEC,
+                  crop_size=IMAGE_SIZE, in_memory=in_memory)
+    train_ds = S2ZNeighboursDataset(args.s2z_store, "train", exclude_from_training=True, **common)
+    val_ds = S2ZNeighboursDataset(args.s2z_store, "val", exclude_from_training=False, **common)
+    print(f"survey2zarray store {args.s2z_store}: {len(train_ds)} training galaxies "
+          f"(split 0 minus exclude_from_training), {len(val_ds)} validation galaxies", flush=True)
+    return train_ds, val_ds
+
+
+def s2z_loaders(args, trainer, train_ds, val_ds, batch_size):
+    """S2ZDataLoaders for this rank (needs the Trainer's topology)."""
+    from survey2zarray.dataset import S2ZDataLoader
+    from survey2zarray.utils.parallel import loader_workers
+
+    workers = args.num_workers
+    if workers is None:  # resolved here to set persistent_workers
+        workers = loader_workers(ceiling=len(train_ds), local_world_size=trainer.num_devices)
+    topology = dict(rank=trainer.global_rank, world_size=trainer.world_size,
+                    local_world_size=trainer.num_devices, num_workers=workers)
+    common = dict(collate_fn=collate_neighbors, pin_memory=True, persistent_workers=workers > 0)
+    # Same seed on every rank, so they share one sampling plan
+    train_loader = S2ZDataLoader(train_ds, batch_size=batch_size, shuffle=True, drop_last=True,
+                                 generator=torch.Generator().manual_seed(args.seed), **topology, **common)
+    val_loader = S2ZDataLoader(val_ds, batch_size=batch_size, shuffle=False, drop_last=False,
+                               generator=torch.Generator().manual_seed(args.seed), **topology, **common)
+    print(f"rank {trainer.global_rank}/{trainer.world_size}: train {len(train_loader)} batches "
+          f"(block-aligned {train_loader.block_aligned}, {train_loader.num_workers} workers), "
+          f"val {len(val_loader)} batches (block-aligned {val_loader.block_aligned})", flush=True)
+    return train_loader, val_loader
+
+
+class S2ZEpochCallback(pl.Callback):
+    """Set S2ZDataLoader's epoch, so each epoch is reshuffled (Lightning normally does this too)."""
+
+    def __init__(self, loader=None):
+        self.loader = loader
+
+    def on_train_epoch_start(self, trainer, pl_module):
+        if self.loader is None:
+            return
+        sampler = getattr(self.loader, "batch_sampler", None)
+        before = getattr(sampler, "epoch", None)
+        self.loader.set_epoch(trainer.current_epoch)
+        if before is not None and before != trainer.current_epoch:
+            print(f"S2ZEpochCallback: the batch sampler was on epoch {before} at the start of epoch "
+                  f"{trainer.current_epoch} (Lightning hadn't set it)", flush=True)
+
+
+def main():
+    args = parse_args()
+    if args.seed is not None:
+        pl.seed_everything(args.seed, workers=True)
+
+    batch_size = args.batch_size
+    precision_setting = args.precision
+    run_dir = os.path.join(args.output_dir, args.run_name)
+    ckpt_dir = os.path.join(run_dir, "checkpoints")
+    os.makedirs(run_dir, exist_ok=True)
+
+    if args.s2z_store:
+        train_ds, val_ds = s2z_datasets(args)
+        train_loader = val_loader = None  # made after the Trainer
+    else:
+        train_ds, val_ds, train_loader, val_loader = precomputed_loaders(args, batch_size)
 
     model = ConditionalFlowMatchingModule(
         in_channels=4,
@@ -191,6 +272,26 @@ def main():
         mask_center=False,
     )
 
+    config = {
+        "batch_size": batch_size,
+        "precision": precision_setting,
+        "dataset": "NeighborsDataset",
+        "image_size": IMAGE_SIZE,
+        "max_steps": args.max_steps,
+        "num_nodes": args.num_nodes,
+        "devices": args.devices,
+        "precomputed_h5": args.precomputed_h5,
+        "exclude_from_training": args.exclude_from_training,
+        "n_train": len(train_ds),
+        "n_val": len(val_ds),
+    }
+    if args.s2z_store:
+        from importlib.metadata import version
+
+        config.update({"dataset": "S2ZNeighboursDataset", "s2z_store": args.s2z_store,
+                       "s2z_cutout_arcsec": train_ds.cutout_size, "s2z_in_memory": args.s2z_in_memory,
+                       "max_neighbors": args.max_neighbors, "survey2zarray_version": version("survey2zarray")})
+
     # Pass config here; Lightning handles DDP so only rank 0 gets real wandb (avoids .config.update() on placeholder)
     wandb_logger = WandbLogger(
         project=args.wandb_project,
@@ -199,19 +300,7 @@ def main():
         id=args.wandb_id,
         resume="allow" if args.wandb_id else None,
         log_model=False,
-        config={
-            "batch_size": batch_size,
-            "precision": precision_setting,
-            "dataset": "NeighborsDataset",
-            "image_size": IMAGE_SIZE,
-            "max_steps": args.max_steps,
-            "num_nodes": args.num_nodes,
-            "devices": args.devices,
-            "precomputed_h5": args.precomputed_h5,
-            "exclude_from_training": args.exclude_from_training,
-            "n_train": len(train_ds),
-            "n_val": len(val_ds),
-        },
+        config=config,
     )
 
     best_checkpoint = ModelCheckpoint(
@@ -230,10 +319,18 @@ def main():
         save_last=True,  # last.ckpt, used by --ckpt-path last
         enable_version_counter=False,  # overwrite last.ckpt on resume instead of adding last-v1.ckpt, ...
     )
+    callbacks = [best_checkpoint, periodic_checkpoint]
+    epoch_callback = S2ZEpochCallback() if args.s2z_store else None
+    if epoch_callback is not None:
+        callbacks.append(epoch_callback)
 
     devices = int(args.devices) if str(args.devices).isdigit() else args.devices
     n_per_node = devices if isinstance(devices, int) else max(torch.cuda.device_count(), 1)
     multi_device = args.num_nodes * n_per_node > 1
+    trainer_kwargs = {}
+    if args.s2z_store:
+        # S2ZDataLoader shards batches across ranks itself
+        trainer_kwargs["use_distributed_sampler"] = False
     trainer = pl.Trainer(
         max_steps=args.max_steps,
         logger=wandb_logger,
@@ -245,9 +342,14 @@ def main():
         precision=precision_setting,
         val_check_interval=args.val_check_interval,
         check_val_every_n_epoch=None,
-        callbacks=[best_checkpoint, periodic_checkpoint],
+        callbacks=callbacks,
         num_sanity_val_steps=0,  # skip sanity check to start training faster (first val batch has heavy CUDA init)
+        **trainer_kwargs,
     )
+
+    if args.s2z_store:
+        train_loader, val_loader = s2z_loaders(args, trainer, train_ds, val_ds, batch_size)
+        epoch_callback.loader = train_loader
 
     trainer.fit(model, train_loader, val_loader, ckpt_path=args.ckpt_path)
 

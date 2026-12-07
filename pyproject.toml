@@ -25,6 +25,13 @@ dependencies = [
   "wandb",
 ]
 
+[project.optional-dependencies]
+# galaxy_counter.s2z; survey2zarray (Python >= 3.13) is installed from its repository
+s2z = [
+  "survey2zarray",
+  "pyarrow",
+]
+
 [tool.setuptools]
 package-dir = {"" = "src"}
 

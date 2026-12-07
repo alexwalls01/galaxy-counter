@@ -25,11 +25,14 @@ pip install -e .
 
 This is a one-time step per environment. After this, all scripts and SLURM jobs that use `torchenv` will be able to import `galaxy_counter`.
 
+For `galaxy_counter.s2z` (survey2zarray stores, Python >= 3.13), install [survey2zarray](https://github.com/alexwalls01/survey2zarray) from its clone, then `pip install -e ".[s2z]"`.
+
 ## Environment variables (optional)
 - `GALAXY_COUNTER_NEIGHBORS_H5`: neighbors HDF5 path
 - `GALAXY_COUNTER_PRECOMPUTED_H5`: precomputed neighbor batches HDF5 path
 - `GALAXY_COUNTER_CHECKPOINT_DIR`: output checkpoint directory
 - `GALAXY_COUNTER_FIGURES_DIR`: where neighbours training saves its latent-space UMAP figures (default `./figures`)
+- `GALAXY_COUNTER_S2Z_STORE`: survey2zarray dataset store to train from instead (`--s2z-store`)
 
 ## Common commands
 ```bash
