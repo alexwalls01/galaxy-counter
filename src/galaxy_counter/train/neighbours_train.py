@@ -26,7 +26,9 @@ encoder (e.g. evaluation galaxies, or duplicate entries of held-out galaxies).
 
 --s2z-store <store> trains from a survey2zarray dataset store (galaxy_counter.s2z) instead of
 --precomputed-h5. The split and exclusions come from the store's catalogue, and S2ZDataLoader
-shards the batches across ranks.
+shards the batches across ranks. Add --s2z-radio-config <config.yaml> for a two-survey radio store
+with galaxy_counter.s2z.radio_columns' columns (galaxy_counter.s2z.radio_dataset); the config sets
+the transforms and final pixel size (= --image-size), and --s2z-statistics the normalisation.
 
 Note on the learning-rate schedule: the model's CosineAnnealingLR uses
 T_max = trainer.max_epochs, which Lightning sets to -1 when only max_steps is given.
@@ -101,8 +103,17 @@ def parse_args():
                         help="Cutout served before the centre crop (default: galaxy_counter.s2z.CUTOUT_ARCSEC)")
     parser.add_argument("--s2z-in-memory", choices=("auto", "true", "false"), default="auto",
                         help="Hold the cutouts in memory (auto: S2ZDataLoader decides)")
+    parser.add_argument("--s2z-radio-config", default=None,
+                        help="survey2zarray config (YAML) for a radio store: train with galaxy_counter.s2z.radio_dataset")
+    parser.add_argument("--s2z-statistics", default=None,
+                        help="Normalisation statistics from 'python -m galaxy_counter.s2z.radio_dataset statistics'")
     parser.add_argument("--max-neighbors", type=int, default=5,
                         help="Same-instrument neighbours per sample, with --s2z-store")
+    parser.add_argument("--image-size", type=int, default=IMAGE_SIZE,
+                        help=f"Model input side in pixels (default {IMAGE_SIZE}; with --s2z-radio-config, the config's "
+                             f"final_pixel_size)")
+    parser.add_argument("--attention-free-levels", type=int, default=0,
+                        help="Highest-resolution UNet levels with plain conv blocks instead of attention (paper: 0)")
     parser.add_argument("--output-dir", default=os.getenv("GALAXY_COUNTER_CHECKPOINT_DIR", "./outputs"),
                         help="Checkpoints and W&B files go in <output-dir>/<run-name> "
                              "(default: $GALAXY_COUNTER_CHECKPOINT_DIR or ./outputs)")
@@ -132,6 +143,10 @@ def parse_args():
                      "(or set GALAXY_COUNTER_PRECOMPUTED_H5 / GALAXY_COUNTER_S2Z_STORE)")
     if args.s2z_store and args.exclude_from_training:
         parser.error("--exclude-from-training is for --precomputed-h5; the store's catalogue holds the exclusions")
+    if (args.s2z_radio_config or args.s2z_statistics) and not args.s2z_store:
+        parser.error("--s2z-radio-config and --s2z-statistics need --s2z-store")
+    if args.image_size != IMAGE_SIZE and not args.s2z_radio_config:
+        parser.error(f"--image-size other than {IMAGE_SIZE} needs --s2z-radio-config (the other modes serve {IMAGE_SIZE} px)")
     if args.num_workers is None and args.precomputed_h5:
         args.num_workers = 0
     return args
@@ -198,6 +213,33 @@ def s2z_datasets(args):
     return train_ds, val_ds
 
 
+def s2z_radio_datasets(args):
+    """Train and val S2ZRadioNeighboursDataset from a radio store and a survey2zarray config."""
+    from galaxy_counter.s2z.radio_dataset import S2ZRadioNeighboursDataset, radio_config, read_statistics, store_rules
+    from survey2zarray.dataset.postprocessing import S2ZPostprocessing
+
+    surveys = store_rules(args.s2z_store)["surveys"]
+    cfg = radio_config(args.s2z_store, args.s2z_radio_config, "train", surveys)
+    if cfg.get("final_pixel_size") != args.image_size:
+        raise SystemExit(f"{args.s2z_radio_config}: final_pixel_size is {cfg.get('final_pixel_size')}, "
+                         f"but --image-size is {args.image_size}")
+    statistics = None
+    if S2ZPostprocessing(cfg.get("postprocessing"), surveys).statistics_split is not None:
+        if not args.s2z_statistics or not os.path.exists(args.s2z_statistics):
+            raise SystemExit(f"The config normalises; measure the statistics first (--s2z-statistics "
+                             f"{args.s2z_statistics}): python -m galaxy_counter.s2z.radio_dataset statistics "
+                             f"--store {args.s2z_store} --config {args.s2z_radio_config} --out <statistics.json>")
+        statistics = read_statistics(args.s2z_statistics)
+        print(f"Normalisation statistics from {args.s2z_statistics}: {statistics}", flush=True)
+    in_memory = {"auto": "auto", "true": True, "false": False}[args.s2z_in_memory]
+    common = dict(max_neighbors=args.max_neighbors, statistics=statistics, in_memory=in_memory)
+    train_ds = S2ZRadioNeighboursDataset(args.s2z_store, args.s2z_radio_config, "train", **common)
+    val_ds = S2ZRadioNeighboursDataset(args.s2z_store, args.s2z_radio_config, "val", **common)
+    print(f"survey2zarray radio store {args.s2z_store} ({', '.join(surveys)}): {len(train_ds)} training and "
+          f"{len(val_ds)} validation sources, {train_ds.final_pixel_size} px", flush=True)
+    return train_ds, val_ds
+
+
 def s2z_loaders(args, trainer, train_ds, val_ds, batch_size):
     """S2ZDataLoaders for this rank (needs the Trainer's topology)."""
     from survey2zarray.dataset import S2ZDataLoader
@@ -248,16 +290,21 @@ def main():
     ckpt_dir = os.path.join(run_dir, "checkpoints")
     os.makedirs(run_dir, exist_ok=True)
 
-    if args.s2z_store:
+    channels, surveys = 4, ("hsc", "legacy")
+    if args.s2z_radio_config:
+        train_ds, val_ds = s2z_radio_datasets(args)
+        channels, surveys = train_ds.channels, tuple(train_ds.surveys)
+        train_loader = val_loader = None  # made after the Trainer
+    elif args.s2z_store:
         train_ds, val_ds = s2z_datasets(args)
         train_loader = val_loader = None  # made after the Trainer
     else:
         train_ds, val_ds, train_loader, val_loader = precomputed_loaders(args, batch_size)
 
     model = ConditionalFlowMatchingModule(
-        in_channels=4,
-        cond_channels=4,
-        image_size=IMAGE_SIZE,
+        in_channels=channels,
+        cond_channels=channels,
+        image_size=args.image_size,
         model_channels=128,
         channel_mult=(1, 2, 4, 4),
         cross_attention_dim=16,
@@ -270,13 +317,19 @@ def main():
         lambda_generative=LAMBDA_GENERATIVE,
         lambda_geometric=LAMBDA_GEOMETRIC,
         mask_center=False,
+        surveys=surveys,
+        attention_free_levels=args.attention_free_levels,
+        # The whole image and its centre 2/3 (48 and 32 px at 48 px, as in the paper)
+        mse_sizes=(args.image_size, args.image_size * 2 // 3),
     )
 
     config = {
         "batch_size": batch_size,
         "precision": precision_setting,
         "dataset": "NeighborsDataset",
-        "image_size": IMAGE_SIZE,
+        "image_size": args.image_size,
+        "attention_free_levels": args.attention_free_levels,
+        "surveys": list(surveys),
         "max_steps": args.max_steps,
         "num_nodes": args.num_nodes,
         "devices": args.devices,
@@ -288,9 +341,12 @@ def main():
     if args.s2z_store:
         from importlib.metadata import version
 
-        config.update({"dataset": "S2ZNeighboursDataset", "s2z_store": args.s2z_store,
+        config.update({"dataset": type(train_ds).__name__, "s2z_store": args.s2z_store,
                        "s2z_cutout_arcsec": train_ds.cutout_size, "s2z_in_memory": args.s2z_in_memory,
                        "max_neighbors": args.max_neighbors, "survey2zarray_version": version("survey2zarray")})
+        if args.s2z_radio_config:
+            config.update({"s2z_radio_config": args.s2z_radio_config, "s2z_statistics": args.s2z_statistics,
+                           "s2z_config": train_ds.config, "store_rules": train_ds.rules})
 
     # Pass config here; Lightning handles DDP so only rank 0 gets real wandb (avoids .config.update() on placeholder)
     wandb_logger = WandbLogger(
