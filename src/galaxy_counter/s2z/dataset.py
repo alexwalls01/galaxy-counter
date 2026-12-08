@@ -86,20 +86,22 @@ class S2ZNeighboursDataset(S2ZDataset):
         self.neighbour_rows = np.where(known, row_of_id[np.where(known, nbr_ids, 0)], -1)
         if ((nbr_ids >= 0) & (self.neighbour_rows < 0)).any():
             raise ValueError(f"{self.store.path}: some neighbours aren't in the store (dropped by survey2zarray?)")
-        self._check_exact_grid()
+        unserved = {s: len(self.source_ids) - len(self.substores[s].index_map) for s in self.surveys}
+        if any(unserved.values()):
+            raise ValueError(f"{self.store.path}: galaxies not served by every survey {unserved}; rebuild the "
+                             f"catalogue without them (build_stores coverage, catalogue --drop-ids)")
+        self._check_size()
 
-    def _check_exact_grid(self):
-        """Every survey must be served with an even number of pixels, at least crop_size."""
+    def _check_size(self):
+        """Every survey must be served with at least crop_size pixels."""
         size = self.servable_cutout_size
         if size < self.cutout_size - 1e-6:
             raise ValueError(f"{self.store.path} serves only {size:.2f}\" of the {self.cutout_size}\" asked for")
         for survey in self.surveys:
-            scales = np.unique(np.round(np.asarray(self.pixel_scale[survey], dtype=np.float64), 9))
-            for scale in scales:
-                n = max(1, int(round(size / scale)))
-                if n < self.crop_size or n % 2:
-                    raise ValueError(f"{survey}: a {size}\" cutout is {n} px at {scale}\"/px; it must be even and "
-                                     f">= {self.crop_size} for the stored pixels to be served unchanged")
+            scale = float(np.max(self.pixel_scale[survey]))
+            n = max(1, int(round(size / scale)))
+            if n < self.crop_size:
+                raise ValueError(f"{survey}: a {size}\" cutout is {n} px at {scale}\"/px, less than {self.crop_size}")
 
     def _read_rows(self, need: dict[str, set]) -> dict[str, dict]:
         """Cutouts per survey for the given store rows, one read per survey."""

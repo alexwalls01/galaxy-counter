@@ -16,7 +16,6 @@ import base64
 import json
 import netrc
 import random
-import re
 import socket
 import sys
 import threading
@@ -42,22 +41,39 @@ CARD = 80
 CHUNK = 8 << 20
 
 
-def hsc_patches(metadata: pd.DataFrame) -> pd.DataFrame:
-    ids = metadata["hsc_object_id"].astype(str).str.extract(r"(\d+)")[0]
+def hsc_patch_of(hsc_object_id: pd.Series) -> pd.DataFrame:
+    """tract, patch_x, patch_y per galaxy."""
+    ids = hsc_object_id.astype(str).str.extract(r"(\d+)")[0]
     if ids.isna().any():
         raise ValueError(f"{int(ids.isna().sum())} HSC object ids are not integers")
     ids = ids.astype("int64").to_numpy()
     # PDR3 object ids encode the tract and patch
-    tiles = pd.DataFrame({"tract": ids >> 42, "patch_x": (ids >> 37) & 31, "patch_y": (ids >> 32) & 31})
+    return pd.DataFrame({"tract": ids >> 42, "patch_x": (ids >> 37) & 31, "patch_y": (ids >> 32) & 31})
+
+
+def hsc_tile_of(hsc_object_id: pd.Series) -> pd.Series:
+    """'<tract>-<x>,<y>' per galaxy, as in the calexp file names."""
+    p = hsc_patch_of(hsc_object_id)
+    return p["tract"].astype(str) + "-" + p["patch_x"].astype(str) + "," + p["patch_y"].astype(str)
+
+
+def legacy_brick_of(legacysurvey_object_id: pd.Series) -> pd.Series:
+    """Brick name per galaxy."""
+    brick = legacysurvey_object_id.astype(str).str.rsplit("-", n=1).str[0]
+    bad = ~brick.str.fullmatch(r"\d{4}[pm]\d{3}")
+    if bad.any():
+        raise ValueError(f"{int(bad.sum())} Legacy object ids don't start with a brick name, e.g. "
+                         f"{legacysurvey_object_id[bad].head(3).tolist()}")
+    return brick
+
+
+def hsc_patches(metadata: pd.DataFrame) -> pd.DataFrame:
+    tiles = hsc_patch_of(metadata["hsc_object_id"])
     return tiles.value_counts().rename("n_galaxies").reset_index().sort_values(["tract", "patch_x", "patch_y"])
 
 
 def legacy_bricks(metadata: pd.DataFrame) -> pd.DataFrame:
-    brick = metadata["legacysurvey_object_id"].astype(str).str.rsplit("-", n=1).str[0]
-    bad = ~brick.str.fullmatch(r"\d{4}[pm]\d{3}")
-    if bad.any():
-        raise ValueError(f"{int(bad.sum())} Legacy object ids don't start with a brick name, e.g. "
-                         f"{metadata.loc[bad, 'legacysurvey_object_id'].head(3).tolist()}")
+    brick = legacy_brick_of(metadata["legacysurvey_object_id"])
     return brick.value_counts().rename_axis("brickname").rename("n_galaxies").reset_index().sort_values("brickname")
 
 

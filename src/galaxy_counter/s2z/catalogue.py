@@ -2,7 +2,8 @@
 Build the dataset store's catalogue: one row per galaxy with id (abs_index), ra, dec, split,
 withheld, duplicate_group, exclude_from_training, neighbours nbr_0.. (ids, nearest first, -1 for
 none) and their distances, and labels. Uses the same rules as the neighbours HDF5 file; the clean
-rules are off by default (use them with --radius-arcmin inf).
+rules are off by default (use them with --radius-arcmin inf). --drop-ids leaves galaxies out (e.g.
+ones survey2zarray can't serve) after the split is drawn, so the others keep their split.
 
     python -m galaxy_counter.s2z.catalogue --metadata metadata.parquet --out catalogue.fits \
         --radius-arcmin inf --train-neighbours-from-train --exclude-overlap --withhold-provabgs --exclude-duplicates
@@ -249,15 +250,32 @@ def image_psf_columns(shard_dir: Path, n: int) -> dict:
     return out
 
 
-def build(meta: pd.DataFrame, args) -> tuple[pd.DataFrame, dict]:
-    """The catalogue (abs_index order) and the rules used."""
+def read_drop_ids(paths, n) -> np.ndarray:
+    """Union of the 'id' columns of the given CSV files."""
+    ids = [pd.read_csv(p)["id"].to_numpy(np.int64) for p in paths]
+    ids = np.unique(np.concatenate(ids)) if ids else np.empty(0, np.int64)
+    if len(ids) and (ids.min() < 0 or ids.max() >= n):
+        sys.exit(f"--drop-ids: ids outside 0..{n - 1}")
+    return ids
+
+
+def build(meta: pd.DataFrame, args, drop=()) -> tuple[pd.DataFrame, dict]:
+    """The catalogue (abs_index order, without the dropped galaxies) and the rules used."""
     n = len(meta)
-    ra, dec = meta["ra"].to_numpy(np.float64), meta["dec"].to_numpy(np.float64)
     t0 = time.time()
     split = training_split(n, args.val_ratio, args.seed, args.shard_batch_size, args.chunks_per_file)
     withheld, group, exclude, trained = training_exclusions(meta, split, args.withhold_provabgs,
                                                             args.exclude_duplicates)
     report_exclusions(split, withheld, group, exclude, trained)
+    keep = np.ones(n, bool)
+    keep[np.asarray(drop, np.int64)] = False
+    if not keep.all():
+        print(f"Dropped (--drop-ids): {(~keep).sum()} galaxies: "
+              + ", ".join(f"{(~keep & (split == s)).sum()} in {name}" for s, name in enumerate(SPLIT_NAMES)))
+    meta, split, withheld, group, exclude, trained = (
+        x[keep] for x in (meta.reset_index(drop=True), split, withheld, group, exclude, trained))
+    meta = meta.reset_index(drop=True)
+    ra, dec = meta["ra"].to_numpy(np.float64), meta["dec"].to_numpy(np.float64)
     overlap = args.overlap_side_arcsec if args.exclude_overlap else 0.0
     rules = args.train_neighbours_from_train
     if rules or overlap > 0:
@@ -295,8 +313,9 @@ def build(meta: pd.DataFrame, args) -> tuple[pd.DataFrame, dict]:
         "chunks_per_file": args.chunks_per_file, "train_neighbours_from_train": bool(rules),
         "exclude_overlap_arcsec": overlap, "withhold_provabgs": bool(args.withhold_provabgs),
         "exclude_duplicates": bool(args.exclude_duplicates),
-        "n": n, "n_train": int((split == 0).sum()), "n_val": int((split == 1).sum()),
-        "n_test": int((split == 2).sum()), "n_trained": int(trained.sum()), "n_excluded": int(exclude.sum()),
+        "n_dropped": int(n - len(meta)), "n": len(meta), "n_train": int((split == 0).sum()),
+        "n_val": int((split == 1).sum()), "n_test": int((split == 2).sum()), "n_trained": int(trained.sum()),
+        "n_excluded": int(exclude.sum()),
     }
     return pd.DataFrame(cols), rules_used
 
@@ -344,6 +363,8 @@ def main():
     clean.add_argument("--exclude-duplicates", action="store_true",
                        help="Don't train on extra copies of galaxies listed twice (same HSC object_id), nor on "
                             "twins of held-out galaxies")
+    p.add_argument("--drop-ids", nargs="+", default=[],
+                   help="CSV files with an 'id' column: galaxies to leave out, after the split is drawn")
     args = p.parse_args()
 
     out = Path(args.out)
@@ -357,10 +378,10 @@ def main():
         sys.exit("metadata has rows without coordinates")
     print(f"{n} galaxies")
 
-    df, rules = build(meta, args)
+    df, rules = build(meta, args, read_drop_ids(args.drop_ids, n))
     if args.shard_dir:
         for name, arr in image_psf_columns(Path(args.shard_dir), n).items():
-            df[name] = arr
+            df[name] = arr[df["id"].to_numpy()]
     write_catalogue(df, rules, out)
     print(f"Wrote {out} ({len(df)} galaxies, {len(df.columns)} columns) and {out.with_suffix('.json').name}")
 
